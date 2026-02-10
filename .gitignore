@@ -1,0 +1,36 @@
+# 데이터베이스
+data.db
+*.db
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# 가상환경
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 백업 파일
+*.backup
+
+# 로그
+*.log
+
+# 임시 파일
+/tmp/
+*.tmp
