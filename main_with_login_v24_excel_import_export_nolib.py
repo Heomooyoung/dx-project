@@ -287,6 +287,40 @@ def init_db():
     if "issue_number" not in cols:
         c.execute("ALTER TABLE records ADD COLUMN issue_number TEXT DEFAULT ''")
 
+    # ─────────────────────────────────────────────
+    # 알림 테이블
+    # ─────────────────────────────────────────────
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            record_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            is_read INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id),
+            FOREIGN KEY(record_id) REFERENCES records(id) ON DELETE CASCADE
+        )
+    """)
+
+    # ─────────────────────────────────────────────
+    # 변경 이력 테이블
+    # ─────────────────────────────────────────────
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            record_id INTEGER NOT NULL,
+            user_id INTEGER,
+            username TEXT NOT NULL,
+            action TEXT NOT NULL,
+            old_value TEXT,
+            new_value TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(record_id) REFERENCES records(id) ON DELETE CASCADE
+        )
+    """)
+
     # 기본 관리자 계정 생성 (최초 1회)
     #  - ID: admin
     #  - PW: admin123!
@@ -446,6 +480,98 @@ def api_delete_comment(data, user):
     except Exception as e:
         print(f"[오류] 댓글 삭제 실패: {e}")
         return {'error': '댓글 삭제 중 오류가 발생했습니다'}
+
+# ─────────────────────────────────────────────
+# 알림 API
+# ─────────────────────────────────────────────
+def api_get_notifications(user_id):
+    """사용자의 알림 목록 조회"""
+    try:
+        with DBConnection() as conn:
+            rows = conn.execute(
+                """SELECT n.*, r.title as record_title, r.issue_number
+                   FROM notifications n
+                   LEFT JOIN records r ON n.record_id = r.id
+                   WHERE n.user_id=?
+                   ORDER BY n.created_at DESC LIMIT 50""",
+                (user_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+    except Exception as e:
+        print(f"[오류] 알림 조회 실패: {e}")
+        return []
+
+def api_mark_notification_read(data, user_id):
+    """알림 읽음 처리"""
+    try:
+        notif_id = data.get('id')
+        with DBConnection() as conn:
+            conn.execute("UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?", (notif_id, user_id))
+            return {"success": True}
+    except Exception as e:
+        print(f"[오류] 알림 읽음 처리 실패: {e}")
+        return {"error": "처리 실패"}
+
+def api_mark_all_read(user_id):
+    """모든 알림 읽음 처리"""
+    try:
+        with DBConnection() as conn:
+            conn.execute("UPDATE notifications SET is_read=1 WHERE user_id=?", (user_id,))
+            return {"success": True}
+    except Exception as e:
+        print(f"[오류] 알림 일괄 읽음 처리 실패: {e}")
+        return {"error": "처리 실패"}
+
+def create_notification(record_id, type_text, message, target_users=None):
+    """알림 생성 헬퍼 함수"""
+    try:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = get_db()
+
+        # target_users가 없으면 모든 사용자에게
+        if not target_users:
+            users = conn.execute("SELECT id FROM users WHERE status='approved'").fetchall()
+            target_users = [u['id'] for u in users]
+
+        for uid in target_users:
+            conn.execute(
+                "INSERT INTO notifications (user_id, record_id, type, message, created_at) VALUES (?, ?, ?, ?, ?)",
+                (uid, record_id, type_text, message, now)
+            )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[오류] 알림 생성 실패: {e}")
+
+# ─────────────────────────────────────────────
+# 변경 이력 API
+# ─────────────────────────────────────────────
+def api_get_history(record_id):
+    """이력의 변경 히스토리 조회"""
+    try:
+        with DBConnection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM history WHERE record_id=? ORDER BY created_at DESC",
+                (record_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+    except Exception as e:
+        print(f"[오류] 변경 이력 조회 실패: {e}")
+        return []
+
+def add_history(record_id, username, action, old_value=None, new_value=None):
+    """변경 이력 추가 헬퍼"""
+    try:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = get_db()
+        conn.execute(
+            "INSERT INTO history (record_id, username, action, old_value, new_value, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (record_id, username, action, old_value, new_value, now)
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[오류] 변경 이력 추가 실패: {e}")
 
 def api_get_systems():
     conn = get_db()
@@ -932,7 +1058,7 @@ def api_add_record(data, user=None):
     else:
         issue_number = f"{year}-0001"
     
-    conn.execute("""
+    cursor = conn.execute("""
         INSERT INTO records (system_id, menu_id, type, title, description, reproduce_steps, status, priority, created_at, updated_at, image_data, created_by, file_name, file_data, issue_number)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
@@ -952,8 +1078,26 @@ def api_add_record(data, user=None):
         data.get("file_data", ""),
         issue_number
     ))
+    record_id = cursor.lastrowid
     conn.commit()
     conn.close()
+
+    # 변경 이력 기록
+    add_history(record_id, user.get("username") if user else "시스템", "이력 생성", None, data.get("title"))
+
+    # 알림 생성 (개발자들에게)
+    conn_temp = get_db()
+    devs = conn_temp.execute("SELECT id FROM users WHERE role='dev' AND status='approved'").fetchall()
+    conn_temp.close()
+    dev_ids = [d['id'] for d in devs]
+    if dev_ids:
+        create_notification(
+            record_id,
+            'new_record',
+            f'새 이력이 등록되었습니다: {data.get("title", "")[:30]}',
+            dev_ids
+        )
+
     return {"success": True}
 
 def api_update_record(data, user=None):
@@ -986,6 +1130,11 @@ def api_update_record(data, user=None):
                 return {"error":"완료(개발사) 처리 시 조치내용을 반드시 입력해야 합니다"}
 
     conn = get_db()
+
+    # 상태 변경 시 알림을 위해 이전 상태 조회
+    old_record = conn.execute("SELECT created_by, status FROM records WHERE id=?", (rec_id,)).fetchone()
+    old_status = old_record['status'] if old_record else None
+
     fields = []
     params = []
 
@@ -997,7 +1146,7 @@ def api_update_record(data, user=None):
 
     if touching_action and role in ("admin","dev","ax","AX","DEV","ADMIN"):
         fields.append("action_by=?")
-        params.append(user.get("username") if user else "")
+        params.append(user.get("full_name") if user else "")
 
     if "created_at" in data:
         fields.append("created_at=?")
@@ -1014,6 +1163,25 @@ def api_update_record(data, user=None):
     conn.execute(f"UPDATE records SET {','.join(fields)} WHERE id=?", params)
     conn.commit()
     conn.close()
+
+    # 상태 변경 이력
+    new_status = data.get('status')
+    if old_status and new_status and old_status != new_status:
+        add_history(rec_id, user.get("username") if user else "시스템", "상태 변경", old_status, new_status)
+
+        # 상태 변경 시 등록자에게 알림
+        if old_record:
+            conn_temp = get_db()
+            creator = conn_temp.execute("SELECT id FROM users WHERE username=?", (old_record['created_by'],)).fetchone()
+            conn_temp.close()
+            if creator:
+                create_notification(
+                    rec_id,
+                    'status_changed',
+                    f'이력 상태가 변경되었습니다: {old_status} → {new_status}',
+                    [creator['id']]
+                )
+
     return {"success": True}
 
 def api_delete_record(data):
@@ -1383,6 +1551,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.json_response([])
 
+        elif path == "/api/notifications":
+            self.json_response(api_get_notifications(user['id']))
+
+        elif path == "/api/history":
+            record_id = params.get("record_id", [None])[0]
+            if record_id:
+                self.json_response(api_get_history(int(record_id)))
+            else:
+                self.json_response([])
+
         elif path == "/api/excel/template":
             if HAS_OPENPYXL:
                 xbytes = excel_template_bytes()
@@ -1505,6 +1683,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(api_add_comment(body, user))
         elif path == "/api/comments/delete":
             self.json_response(api_delete_comment(body, user))
+
+        elif path == "/api/notifications/read":
+            self.json_response(api_mark_notification_read(body, user['id']))
+        elif path == "/api/notifications/mark_all_read":
+            self.json_response(api_mark_all_read(user['id']))
 
         elif path == "/api/excel/import":
             # body: {file_name, file_data}  file_data can be dataURL or raw base64
@@ -2099,11 +2282,11 @@ body.light-theme .toggle-thumb { left: 21px; }
     <div class="modal-body">
       <div class="form-row">
         <label>아이디</label>
-        <input type="text" id="auth-username" placeholder="예: honggildong">
+        <input type="text" id="auth-username" placeholder="예: honggildong" onkeypress="if(event.key==='Enter') submitAuth()">
       </div>
       <div class="form-row">
         <label>비밀번호</label>
-        <input type="password" id="auth-password" placeholder="6자 이상">
+        <input type="password" id="auth-password" placeholder="6자 이상" onkeypress="if(event.key==='Enter') submitAuth()">
       </div>
 
       <div class="form-row" id="auth-extra-name" style="display:none;">
@@ -2156,14 +2339,26 @@ body.light-theme .toggle-thumb { left: 21px; }
           <span class="toggle-label" id="theme-label">🌙 다크</span>
           <div class="toggle-track"><div class="toggle-thumb"></div></div>
         </div>
+        <div class="notif-icon" onclick="toggleNotifications()" style="position:relative;cursor:pointer;font-size:20px;">
+          🔔
+          <span id="notif-badge" style="display:none;position:absolute;top:-5px;right:-5px;background:#e06c75;color:#fff;border-radius:50%;width:18px;height:18px;font-size:10px;align-items:center;justify-content:center;font-weight:bold;">0</span>
+        </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <button class="btn btn-secondary" style="padding:6px 10px;" onclick="openAccount()" id="user-label"></button>
           <button class="btn btn-secondary" id="btn-admin" style="display:none;padding:6px 10px;" onclick="openAdmin()">관리</button>
           <button class="btn btn-secondary" style="padding:6px 10px;" onclick="logout()">로그아웃</button>
         </div>
         <button class="btn btn-secondary" style="padding:6px 10px;" onclick="openMasterData()">기준정보</button>
-        <button class="btn btn-secondary" style="padding:6px 10px;" onclick="sharePage()">공유</button>
         <button class="reg-btn" onclick="openRegister()">＋ 등록</button>
+      </div>
+
+      <!-- 알림 패널 -->
+      <div id="notif-panel" style="display:none;position:absolute;top:50px;right:20px;width:350px;max-height:400px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);overflow-y:auto;z-index:1000;">
+        <div style="padding:12px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-weight:bold;color:var(--text-primary);">알림</span>
+          <button onclick="markAllRead()" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:12px;">모두 읽음</button>
+        </div>
+        <div id="notif-list"></div>
       </div>
     </header>
 
@@ -2232,7 +2427,7 @@ body.light-theme .toggle-thumb { left: 21px; }
 
       <div class="form-row">
         <label>재현절차</label>
-        <textarea id="reg-repro" placeholder="재현 단계를 입력하세요 (선택사항)"></textarea>
+        <textarea id="reg-repro" placeholder="※ 문제/오류/개선사항을 어떻게 재현할 수 있는지 단계별로 작성하세요.&#10;예) 1) 메뉴 A 진입 → 2) 버튼 B 클릭 → 3) 팝업에서 C 입력 → 4) 저장 → 5) 오류 발생"></textarea>
       </div>
 <div class="form-row">
         <label>날짜</label>
@@ -2479,7 +2674,11 @@ let state = {
   listMenuFilter: '',
   sortBy: 'created_at',
   sortDir: 'desc',
-  searchQuery: ''
+  searchQuery: '',
+  dateStart: '',
+  dateEnd: '',
+  filterCreator: '',
+  filterActionBy: ''
 };
 
 
@@ -2506,7 +2705,7 @@ function applyRoleUI(){
   const titleEl = document.getElementById('app-title');
   if(titleEl) titleEl.textContent = `⚙ DX시스템 개선 이력 관리 (${label})`;
   const userEl = document.getElementById('user-label');
-  if(userEl) userEl.textContent = `${currentUser?.username||''} (${label})`;
+  if(userEl) userEl.textContent = `${currentUser?.username||''} / ${currentUser?.full_name||''} (${label})`;
   const adminBtn = document.getElementById('btn-admin');
   if(adminBtn) adminBtn.style.display = (String(currentUser?.role||'').toLowerCase()==='admin') ? 'inline-flex' : 'none';
 }
@@ -2735,17 +2934,6 @@ function syncUrlParams(){
   history.replaceState(null,'', location.pathname + '?' + p.toString());
 }
 
-async function sharePage(){
-  syncUrlParams();
-  const url = location.href;
-  try{
-    await navigator.clipboard.writeText(url);
-    alert('링크가 복사되었습니다.');
-  }catch(e){
-    prompt('아래 링크를 복사해서 공유하세요', url);
-  }
-}
-
 // sorting helpers
 function sortLabel(key,label){
   const mark = (state.sortBy===key) ? (state.sortDir==='asc' ? ' ▲' : ' ▼') : '';
@@ -2923,6 +3111,14 @@ function closeImageViewer(){
 
 function onRegFileChange(file){
   if(!file) return;
+  // 파일 크기 제한: 10MB
+  const maxSize = 10 * 1024 * 1024; // 10MB in bytes
+  if(file.size > maxSize){
+    alert(`파일 크기가 너무 큽니다. 최대 10MB까지 업로드 가능합니다.\n현재 파일 크기: ${(file.size / 1024 / 1024).toFixed(2)}MB`);
+    const rf = document.getElementById('reg-file');
+    if(rf) rf.value = '';
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     document.getElementById('reg-file-name').value = file.name || '';
@@ -2967,6 +3163,10 @@ async function init() {
   editorSetupOnce();
   renderSidebar();
   renderDashboard();
+
+  // 알림 최초 로드 및 30초마다 자동 갱신
+  loadNotifications();
+  setInterval(loadNotifications, 30000);
 }
 
 // ─── SIDEBAR ───
@@ -3039,6 +3239,26 @@ function performSearch() {
     state.searchQuery = searchInput.value.trim();
     renderList();
   }
+}
+
+function applyFilters() {
+  // 모든 필터 값을 state에 저장
+  const dateStartEl = document.getElementById('filter-date-start');
+  const dateEndEl = document.getElementById('filter-date-end');
+  const creatorEl = document.getElementById('filter-creator');
+  const actionByEl = document.getElementById('filter-action-by');
+
+  if (dateStartEl) state.dateStart = dateStartEl.value;
+  if (dateEndEl) state.dateEnd = dateEndEl.value;
+  if (creatorEl) state.filterCreator = creatorEl.value.trim();
+  if (actionByEl) state.filterActionBy = actionByEl.value.trim();
+
+  // renderList 호출
+  const statusFilter = document.getElementById('filter-status')?.value || '';
+  const typeFilter = document.getElementById('filter-type')?.value || '';
+  const menuFilter = document.getElementById('filter-menu')?.value || '';
+
+  renderList(statusFilter, typeFilter, menuFilter);
 }
 
 function refreshView() {
@@ -3161,6 +3381,40 @@ async function renderList(statusFilter, typeFilter, menuFilter) {
     });
   }
 
+  // 날짜 범위 필터링 (클라이언트)
+  if (Array.isArray(records)) {
+    if (state.dateStart) {
+      records = records.filter(r => {
+        const createdDate = (r.created_at || '').substring(0, 10); // YYYY-MM-DD
+        return createdDate >= state.dateStart;
+      });
+    }
+    if (state.dateEnd) {
+      records = records.filter(r => {
+        const createdDate = (r.created_at || '').substring(0, 10);
+        return createdDate <= state.dateEnd;
+      });
+    }
+  }
+
+  // 등록자 필터링 (클라이언트)
+  if (state.filterCreator && Array.isArray(records)) {
+    const creatorQuery = state.filterCreator.toLowerCase();
+    records = records.filter(r => {
+      const creator = String(r.created_by || '').toLowerCase();
+      return creator.includes(creatorQuery);
+    });
+  }
+
+  // 조치자 필터링 (클라이언트)
+  if (state.filterActionBy && Array.isArray(records)) {
+    const actionByQuery = state.filterActionBy.toLowerCase();
+    records = records.filter(r => {
+      const actionBy = String(r.action_by || '').toLowerCase();
+      return actionBy.includes(actionByQuery);
+    });
+  }
+
   // 정렬(클라이언트)
   if(Array.isArray(records) && state.sortBy){
     const k = state.sortBy;
@@ -3185,23 +3439,29 @@ async function renderList(statusFilter, typeFilter, menuFilter) {
     menuOptions += `<option value="${m.id}" ${String(menuFilter) === String(m.id) ? 'selected' : ''}>${m.name}</option>`;
   });
 
-  let html = `<div class="filter-bar">
-    <select id="filter-menu" onchange="renderList(document.getElementById('filter-status').value, document.getElementById('filter-type').value, this.value)">
+  let html = `<div class="filter-bar" style="flex-wrap:wrap;gap:8px;">
+    <select id="filter-menu" onchange="applyFilters()">
       ${menuOptions}
     </select>
-    <select id="filter-status" onchange="renderList(this.value, document.getElementById('filter-type').value, document.getElementById('filter-menu').value)">
+    <select id="filter-status" onchange="applyFilters()">
       <option value="">조치 상태 전체</option>
       <option value="접수" ${statusFilter === '접수' ? 'selected' : ''}>접수</option>
       <option value="검토중(개발사)" ${statusFilter === '검토중(개발사)' ? 'selected' : ''}>검토중(개발사)</option>
       <option value="완료(개발사)" ${statusFilter === '완료(개발사)' ? 'selected' : ''}>완료(개발사)</option>
       <option value="검증완료(AX)" ${statusFilter === '검증완료(AX)' ? 'selected' : ''}>검증완료(AX)</option>
     </select>
-    <select id="filter-type" onchange="renderList(document.getElementById('filter-status').value, this.value, document.getElementById('filter-menu').value)">
+    <select id="filter-type" onchange="applyFilters()">
       <option value="">유형 전체</option>
       <option value="오류" ${typeFilter === '오류' ? 'selected' : ''}>오류</option>
       <option value="기능 추가" ${typeFilter === '기능 추가' ? 'selected' : ''}>기능 추가</option>
       <option value="기타" ${typeFilter === '기타' ? 'selected' : ''}>기타</option>
     </select>
+
+    <input type="date" id="filter-date-start" placeholder="시작일" value="${state.dateStart || ''}" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:6px 10px;border-radius:6px;font-size:12px;" onchange="applyFilters()">
+    <input type="date" id="filter-date-end" placeholder="종료일" value="${state.dateEnd || ''}" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:6px 10px;border-radius:6px;font-size:12px;" onchange="applyFilters()">
+
+    <input type="text" id="filter-creator" placeholder="등록자" value="${state.filterCreator || ''}" style="width:120px;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:6px 10px;border-radius:6px;font-size:12px;" onchange="applyFilters()">
+    <input type="text" id="filter-action-by" placeholder="조치자" value="${state.filterActionBy || ''}" style="width:120px;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:6px 10px;border-radius:6px;font-size:12px;" onchange="applyFilters()">
 
     <input type="text" id="search-input" placeholder="제목/내용/이슈번호 검색..." value="${state.searchQuery || ''}" style="flex:1;max-width:300px;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:6px 10px;border-radius:6px;font-size:12px;outline:none;" onkeypress="if(event.key==='Enter')performSearch()">
     <button class="btn btn-secondary" type="button" style="padding:6px 10px;" onclick="performSearch()">🔍 검색</button>
@@ -3356,7 +3616,7 @@ async function openRegister() {
   document.getElementById('reg-file-preview-name').textContent = '';
   const rf=document.getElementById('reg-file'); if(rf) rf.value='';
   document.getElementById('reg-desc').value = '';
-  const rr=document.getElementById('reg-repro'); if(rr) rr.value = '※ 문제/오류/개선사항을 어떻게 재현할 수 있는지 단계별로 작성하세요.\n예) 1) 메뉴 A 진입 → 2) 버튼 B 클릭 → 3) 팝업에서 C 입력 → 4) 저장 → 5) 오류 발생';
+  document.getElementById('reg-repro').value = '';
   document.getElementById('reg-date').value = (new Date()).toISOString().slice(0,16);
   document.getElementById('reg-type').value = '오류';
   document.getElementById('reg-priority').value = '중';
@@ -3417,6 +3677,13 @@ function editorSetupOnce(){
   document.getElementById('ed-file').addEventListener('change', (e)=>{
     const f = e.target.files && e.target.files[0];
     if(!f) return;
+    // 파일 크기 제한: 10MB
+    const maxSize = 10 * 1024 * 1024;
+    if(f.size > maxSize){
+      alert(`파일 크기가 너무 큽니다. 최대 10MB까지 업로드 가능합니다.\n현재 파일 크기: ${(f.size / 1024 / 1024).toFixed(2)}MB`);
+      e.target.value = '';
+      return;
+    }
     const r = new FileReader();
     r.onload = (ev)=> editorLoadBase(ev.target.result);
     r.readAsDataURL(f);
@@ -4076,6 +4343,11 @@ async function openDetail(id) {
     </div>
 
     <div style="margin-top:24px;padding-top:24px;border-top:2px solid var(--border);">
+      <div style="font-weight:900;font-size:15px;margin-bottom:14px;">변경 이력</div>
+      <div id="history-timeline" style="max-height:200px;overflow-y:auto;margin-bottom:24px;"></div>
+    </div>
+
+    <div style="margin-top:24px;padding-top:24px;border-top:2px solid var(--border);">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
         <div style="font-weight:900;font-size:15px;">댓글</div>
         <div id="comments-count" style="color:var(--text-muted);font-size:12px;"></div>
@@ -4096,6 +4368,9 @@ async function openDetail(id) {
 
   document.getElementById('modal-detail-body').innerHTML = html;
   document.getElementById('modal-detail').classList.add('show');
+
+  // 변경 이력 로드
+  loadHistory(id);
 
   // 댓글 로드
   loadComments(id);
@@ -4122,6 +4397,14 @@ function pickActionStatus(status, btn){
 
 function onDetailActionImgChange(file){
   if(!file) return;
+  // 파일 크기 제한: 10MB
+  const maxSize = 10 * 1024 * 1024;
+  if(file.size > maxSize){
+    alert(`파일 크기가 너무 큽니다. 최대 10MB까지 업로드 가능합니다.\n현재 파일 크기: ${(file.size / 1024 / 1024).toFixed(2)}MB`);
+    const rf = document.getElementById('detail-action-img');
+    if(rf) rf.value = '';
+    return;
+  }
   const reader = new FileReader();
   reader.onload = ()=>{
     document.getElementById('detail-action-image-data').value = reader.result || '';
@@ -4132,6 +4415,14 @@ function onDetailActionImgChange(file){
 }
 function onDetailActionFileChange(file){
   if(!file) return;
+  // 파일 크기 제한: 10MB
+  const maxSize = 10 * 1024 * 1024;
+  if(file.size > maxSize){
+    alert(`파일 크기가 너무 큽니다. 최대 10MB까지 업로드 가능합니다.\n현재 파일 크기: ${(file.size / 1024 / 1024).toFixed(2)}MB`);
+    const rf = document.getElementById('detail-action-file');
+    if(rf) rf.value = '';
+    return;
+  }
   const reader = new FileReader();
   reader.onload = ()=>{
     document.getElementById('detail-action-file-name').value = file.name || '';
@@ -4269,6 +4560,78 @@ async function deleteComment(commentId, recordId) {
   } catch (e) {
     console.error('댓글 삭제 실패:', e);
     alert('댓글 삭제에 실패했습니다.');
+  }
+}
+
+// ─── 알림 관련 함수 ───
+async function loadNotifications() {
+  try {
+    const data = await GET('/api/notifications');
+    const unread = data.filter(n => !n.is_read).length;
+    const badge = document.getElementById('notif-badge');
+    badge.textContent = unread;
+    badge.style.display = unread > 0 ? 'flex' : 'none';
+
+    const html = data.map(n => `
+      <div onclick="openNotification(${n.record_id}, ${n.id})" style="padding:12px;border-bottom:1px solid var(--border);cursor:pointer;background:${n.is_read ? 'transparent' : 'rgba(97,175,239,0.1)'};transition:background var(--transition);" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='${n.is_read ? 'transparent' : 'rgba(97,175,239,0.1)'}'">
+        <div style="font-size:12px;color:var(--text-secondary);">${n.created_at}</div>
+        <div style="font-size:13px;color:var(--text-primary);margin-top:4px;">${n.message}</div>
+        ${n.issue_number ? `<div style="font-size:11px;color:var(--accent);margin-top:2px;">#${n.issue_number}</div>` : ''}
+      </div>
+    `).join('');
+
+    document.getElementById('notif-list').innerHTML = html || '<div style="padding:20px;text-align:center;color:var(--text-muted);">알림이 없습니다</div>';
+  } catch (e) {
+    console.error('알림 로드 실패:', e);
+  }
+}
+
+function toggleNotifications() {
+  const panel = document.getElementById('notif-panel');
+  panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+  if (panel.style.display === 'block') loadNotifications();
+}
+
+async function openNotification(recordId, notifId) {
+  try {
+    await POST('/api/notifications/read', {id: notifId});
+    document.getElementById('notif-panel').style.display = 'none';
+    // 해당 이력 상세보기 열기
+    await openDetail(recordId);
+    loadNotifications();
+  } catch (e) {
+    console.error('알림 처리 실패:', e);
+  }
+}
+
+async function markAllRead() {
+  try {
+    await POST('/api/notifications/mark_all_read');
+    loadNotifications();
+  } catch (e) {
+    console.error('알림 일괄 읽음 실패:', e);
+  }
+}
+
+// ─── 변경 이력 관련 함수 ───
+async function loadHistory(recordId) {
+  try {
+    const data = await GET(`/api/history?record_id=${recordId}`);
+    const html = data.map(h => `
+      <div style="display:flex;gap:10px;padding:8px;border-left:2px solid var(--accent);margin-left:10px;margin-bottom:8px;">
+        <div style="font-size:11px;color:var(--text-muted);min-width:120px;">${h.created_at}</div>
+        <div style="flex:1;">
+          <div style="font-size:12px;color:var(--text-primary);font-weight:600;">${h.action}</div>
+          ${h.old_value && h.new_value ? `<div style="font-size:11px;color:var(--text-secondary);margin-top:2px;">${h.old_value} → ${h.new_value}</div>` : ''}
+          <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">by ${h.username}</div>
+        </div>
+      </div>
+    `).join('');
+
+    document.getElementById('history-timeline').innerHTML = html || '<div style="padding:10px;color:var(--text-muted);font-size:12px;">변경 이력이 없습니다</div>';
+  } catch (e) {
+    console.error('변경 이력 로드 실패:', e);
+    document.getElementById('history-timeline').innerHTML = '<div style="padding:10px;color:var(--text-muted);font-size:12px;">변경 이력을 불러올 수 없습니다</div>';
   }
 }
 

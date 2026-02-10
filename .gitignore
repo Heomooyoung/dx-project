@@ -34,3 +34,6 @@ Thumbs.db
 # 임시 파일
 /tmp/
 *.tmp
+
+# Claude Code
+.claude/
